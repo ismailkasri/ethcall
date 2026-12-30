@@ -9,20 +9,10 @@ const { ethers } = require('ethers');
 // ==================== Configuration ====================
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const ETH_WSS_URL = process.env.ETH_WSS_URL;         // Chainstack Execution WSS Endpoint
+const ETH_RPC_URL = process.env.ETH_RPC_URL;         // Chainstack Execution HTTPS Endpoint
+const INFURA_RPC_URL = process.env.INFURA_RPC_URL;   // Infura HTTPS Endpoint (Optional Backup)
 const PORT = process.env.PORT || 10000;
-
-// Collect all HTTPS RPC endpoints (Chainstack + Infura)
-const RAW_RPC_URLS = [
-  { label: 'ETH_RPC_URL', url: process.env.ETH_RPC_URL },
-  { label: 'CHAINSTACK_RPC_URL', url: process.env.CHAINSTACK_RPC_URL },
-  { label: 'INFURA_RPC_URL', url: process.env.INFURA_RPC_URL },
-].filter((item) => item.url && item.url.trim().length > 0);
-
-// Collect all WSS endpoints (Chainstack primary, Infura fallback)
-const WSS_ENDPOINTS = [
-  { label: 'Chainstack WSS', url: process.env.ETH_WSS_URL || process.env.CHAINSTACK_WSS_URL },
-  { label: 'Infura WSS', url: process.env.INFURA_WSS_URL },
-].filter((item) => item.url && item.url.trim().length > 0);
 
 if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || RAW_RPC_URLS.length === 0) {
   console.error('❌ Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and at least one HTTPS RPC (ETH_RPC_URL / INFURA_RPC_URL)');
