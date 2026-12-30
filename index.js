@@ -14,6 +14,17 @@ const ETH_RPC_URL = process.env.ETH_RPC_URL;         // Chainstack Execution HTT
 const INFURA_RPC_URL = process.env.INFURA_RPC_URL;   // Infura HTTPS Endpoint (Optional Backup)
 const PORT = process.env.PORT || 10000;
 
+const RAW_RPC_URLS = [
+  { label: 'ETH_RPC_URL', url: ETH_RPC_URL },
+  { label: 'CHAINSTACK_RPC_URL', url: process.env.CHAINSTACK_RPC_URL },
+  { label: 'INFURA_RPC_URL', url: INFURA_RPC_URL },
+].filter((item) => item.url && item.url.trim().length > 0);
+
+const WSS_ENDPOINTS = [
+  { label: 'Chainstack WSS', url: ETH_WSS_URL || process.env.CHAINSTACK_WSS_URL },
+  { label: 'Infura WSS', url: process.env.INFURA_WSS_URL },
+].filter((item) => item.url && item.url.trim().length > 0);
+
 if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || RAW_RPC_URLS.length === 0) {
   console.error('❌ Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and at least one HTTPS RPC (ETH_RPC_URL / INFURA_RPC_URL)');
   process.exit(1);
@@ -22,7 +33,7 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || RAW_RPC_URLS.length === 0) {
 const SCAN_INTERVAL_MS = 85 * 1000;             // 85 seconds
 const TRACKER_INTERVAL_MS = 85 * 1000;          // 85 seconds
 const SLEEP_DURATION_MS = 15 * 60 * 1000;       // 15 minutes
-const MAX_TOKEN_AGE_MS = 12 * 60 * 60 * 1000;   // 12 hours (720m)
+const MAX_TOKEN_AGE_MS = 12 * 60 * 60 * 1000;   // Prune stale WSS cache after 12h
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune multiplier tracking after 24h
 const DEX_CHUNK_SIZE = 5;                       // Prevent DexScreener 30-pair cap truncation
 
@@ -111,7 +122,6 @@ function detectProviderName(url, fallbackLabel) {
   return fallbackLabel;
 }
 
-// Deduplicate RPC URLs and give each provider its own 4 req/sec limiter
 const seenRpcUrls = new Set();
 const rpcPool = [];
 for (const entry of RAW_RPC_URLS) {
@@ -157,6 +167,7 @@ const watchedPools = new Map();        // poolAddr -> { tokenAddr, tokenIs0, isV
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({
+    name: 'ETH Alpha Alert',
     status: 'running',
     chain: 'ethereum',
     httpsProviders: rpcPool.map((p) => p.name),
@@ -207,6 +218,22 @@ function formatElapsed(ms) {
   const hours = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function formatTokenAge(pairCreatedAt) {
+  if (!pairCreatedAt || Number(pairCreatedAt) <= 0) return 'N/A';
+  const totalMins = Math.max(0, Math.round((Date.now() - Number(pairCreatedAt)) / 60000));
+  if (totalMins >= 1440) {
+    const days = Math.floor(totalMins / 1440);
+    const hours = Math.floor((totalMins % 1440) / 60);
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (totalMins >= 60) {
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${totalMins}m`;
 }
 
 function isValidEthAddress(addr) {
@@ -606,8 +633,6 @@ async function getDevHoldingViaRpc(tokenAddress, creatorAddress) {
     return null;
   }
 
-  // totalSupply() -> 0x18160ddd
-  // balanceOf(address) -> 0x70a08231 + 32-byte padded address
   const paddedCreator = creatorAddress.toLowerCase().replace('0x', '').padStart(64, '0');
   const balanceCallData = `0x70a08231${paddedCreator}`;
 
@@ -629,7 +654,7 @@ async function getDevHoldingViaRpc(tokenAddress, creatorAddress) {
   return {
     devBalance,
     devPct,
-    label: devBalance === 0n || devPct < 0.01 ? 'Sold ✅' : `${devPct.toFixed(2)}% ✅`,
+    label: devBalance === 0n || devPct < 0.01 ? 'Sold ✅' : `${devPct.toFixed(2)}%`,
   };
 }
 
@@ -659,7 +684,7 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
   }
 }
 
-// ==================== Gate 1: Combined WSS + DexScreener + GeckoTerminal Discovery ====================
+// ==================== Candidate Discovery (No Age/Min-Filter Restrictions) ====================
 async function fetchCandidateAddresses() {
   const now = Date.now();
 
@@ -693,29 +718,23 @@ async function fetchCandidateAddresses() {
     addressSet.add(lower);
   };
 
-  // 1. Prioritize WSS tokens (>= 10m old, sorted by active Swap buys then newest)
-  const matureWss = Array.from(wssDiscoveredTokens.entries())
-    .filter(([, meta]) => now - meta.createdAt >= 10 * 60 * 1000)
-    .sort((a, b) => (b[1].swapBuys - a[1].swapBuys) || (b[1].createdAt - a[1].createdAt));
+  // 1. GeckoTerminal trending_pools & new_pools (highest volume/fresh ETH activity)
+  if (geckoTrending && Array.isArray(geckoTrending.data)) {
+    for (const pool of geckoTrending.data) {
+      const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
+      const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
 
-  for (const [addr] of matureWss) {
-    addCandidate(addr);
-  }
-
-  // 2. DexScreener boosts & profiles (Ethereum only)
-  if (Array.isArray(boosts)) {
-    for (const item of boosts) {
-      if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
+      if (baseAddr && !IGNORED_TOKENS.has(baseAddr)) {
+        addCandidate(baseAddr);
+        if (!geckoPoolsMap.has(baseAddr)) geckoPoolsMap.set(baseAddr, pool);
+      }
+      if (quoteAddr && !IGNORED_TOKENS.has(quoteAddr)) {
+        addCandidate(quoteAddr);
+        if (!geckoPoolsMap.has(quoteAddr)) geckoPoolsMap.set(quoteAddr, pool);
+      }
     }
   }
 
-  if (Array.isArray(profiles)) {
-    for (const item of profiles) {
-      if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
-    }
-  }
-
-  // 3. GeckoTerminal new_pools
   if (geckoNew && Array.isArray(geckoNew.data)) {
     for (const pool of geckoNew.data) {
       const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
@@ -732,21 +751,25 @@ async function fetchCandidateAddresses() {
     }
   }
 
-  // 4. GeckoTerminal trending_pools
-  if (geckoTrending && Array.isArray(geckoTrending.data)) {
-    for (const pool of geckoTrending.data) {
-      const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
-      const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
-
-      if (baseAddr && !IGNORED_TOKENS.has(baseAddr)) {
-        addCandidate(baseAddr);
-        if (!geckoPoolsMap.has(baseAddr)) geckoPoolsMap.set(baseAddr, pool);
-      }
-      if (quoteAddr && !IGNORED_TOKENS.has(quoteAddr)) {
-        addCandidate(quoteAddr);
-        if (!geckoPoolsMap.has(quoteAddr)) geckoPoolsMap.set(quoteAddr, pool);
-      }
+  // 2. DexScreener boosts & profiles (Ethereum only)
+  if (Array.isArray(boosts)) {
+    for (const item of boosts) {
+      if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
     }
+  }
+
+  if (Array.isArray(profiles)) {
+    for (const item of profiles) {
+      if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
+    }
+  }
+
+  // 3. WSS discovered tokens (all ages, sorted by active Swap buys then newest)
+  const wssSorted = Array.from(wssDiscoveredTokens.entries())
+    .sort((a, b) => (b[1].swapBuys - a[1].swapBuys) || (b[1].createdAt - a[1].createdAt));
+
+  for (const [addr] of wssSorted) {
+    addCandidate(addr);
   }
 
   return {
@@ -789,7 +812,6 @@ async function fetchBestDexPairs(candidates, geckoPoolsMap) {
   const bestPairs = new Map();
   const candidateSet = new Set(candidates);
 
-  // Query DexScreener /tokens/v1/ethereum in chunks of 5 so the 30-pair limit never drops tokens
   for (let i = 0; i < candidates.length; i += DEX_CHUNK_SIZE) {
     const chunk = candidates.slice(i, i + DEX_CHUNK_SIZE);
     const raw = await dexGet(`https://api.dexscreener.com/tokens/v1/ethereum/${chunk.join(',')}`);
@@ -813,7 +835,6 @@ async function fetchBestDexPairs(candidates, geckoPoolsMap) {
     }
   }
 
-  // Fallback to GeckoTerminal pool snapshot if DexScreener has not indexed the pair yet
   for (const addr of candidates) {
     if (!bestPairs.has(addr) && geckoPoolsMap.has(addr)) {
       const normalized = normalizeGeckoPoolToPair(geckoPoolsMap.get(addr), addr);
@@ -826,31 +847,8 @@ async function fetchBestDexPairs(candidates, geckoPoolsMap) {
   return bestPairs;
 }
 
-function passesGoldenFilter(pair) {
-  if (!pair || pair.chainId !== 'ethereum') return false;
-  if (!pair.pairCreatedAt) return false;
-
-  // Age between 10 minutes and 720 minutes (12 hours)
-  const ageMinutes = (Date.now() - Number(pair.pairCreatedAt)) / 60000;
-  if (ageMinutes < 10 || ageMinutes > 720) return false;
-
-  // Liquidity >= $8,000
-  const lpUsd = Number(pair.liquidity?.usd || 0);
-  if (lpUsd < 8000) return false;
-
-  // 1h volume > $10,000
-  const vol1h = Number(pair.volume?.h1 || 0);
-  if (vol1h <= 10000) return false;
-
-  // At least 10 buys in the last hour
-  const buys = Number(pair.txns?.h1?.buys || 0);
-  if (buys < 10) return false;
-
-  return true;
-}
-
-// ==================== Gate 2: GoPlus Security + Dual HTTPS RPC (Chainstack + Infura) ====================
-async function checkTokenSecurity(tokenAddress, pairAddress) {
+// ==================== Basic GoPlus Security + Optional RPC Info ====================
+async function checkBasicSecurity(tokenAddress, pairAddress) {
   const lowerToken = tokenAddress.toLowerCase();
   const url = `https://api.gopluslabs.io/api/v1/token_security/1?contract_addresses=${lowerToken}`;
 
@@ -865,64 +863,62 @@ async function checkTokenSecurity(tokenAddress, pairAddress) {
 
   if (!goPlusData) return null;
 
-  // Basic contract safety flags
-  if (goPlusData.is_honeypot !== '0') return null;
-  if (goPlusData.is_open_source !== '1') return null;
-  if (goPlusData.is_mintable === '1') return null;
-  if (goPlusData.cannot_sell_all === '1') return null;
+  // Reject only honeypots and 100% tax traps
+  if (goPlusData.is_honeypot === '1') return null;
 
-  // Tax checks (<= 5%)
-  if (goPlusData.buy_tax === undefined || goPlusData.buy_tax === '' || goPlusData.sell_tax === undefined || goPlusData.sell_tax === '') {
-    return null;
-  }
-  const buyTaxPct = Number(goPlusData.buy_tax) * 100;
-  const sellTaxPct = Number(goPlusData.sell_tax) * 100;
-  if (Number.isNaN(buyTaxPct) || Number.isNaN(sellTaxPct) || buyTaxPct < 0 || sellTaxPct < 0 || buyTaxPct > 5 || sellTaxPct > 5) {
-    return null;
-  }
+  const hasBuyTax = goPlusData.buy_tax !== undefined && goPlusData.buy_tax !== '';
+  const hasSellTax = goPlusData.sell_tax !== undefined && goPlusData.sell_tax !== '';
+  const buyTaxPct = hasBuyTax ? Number(goPlusData.buy_tax) * 100 : null;
+  const sellTaxPct = hasSellTax ? Number(goPlusData.sell_tax) * 100 : null;
 
-  // Holders concentration check (exclude LP & burn addresses): Top 10 <= 28%, Top 1 <= 5%
-  if (!Array.isArray(goPlusData.holders) || goPlusData.holders.length === 0) {
-    return null;
-  }
+  if (buyTaxPct !== null && (Number.isNaN(buyTaxPct) || buyTaxPct >= 100 || buyTaxPct < 0)) return null;
+  if (sellTaxPct !== null && (Number.isNaN(sellTaxPct) || sellTaxPct >= 100 || sellTaxPct < 0)) return null;
 
-  const lpAddresses = new Set();
-  if (pairAddress) lpAddresses.add(pairAddress.toLowerCase());
-  if (Array.isArray(goPlusData.dex)) {
-    for (const d of goPlusData.dex) {
-      if (d.pair) lpAddresses.add(d.pair.toLowerCase());
+  // Compute Top 10 & Top 1 for alert display (non-blocking)
+  let top1Pct = null;
+  let top10Pct = null;
+
+  if (Array.isArray(goPlusData.holders) && goPlusData.holders.length > 0) {
+    const lpAddresses = new Set();
+    if (pairAddress) lpAddresses.add(pairAddress.toLowerCase());
+    if (Array.isArray(goPlusData.dex)) {
+      for (const d of goPlusData.dex) {
+        if (d.pair) lpAddresses.add(d.pair.toLowerCase());
+      }
+    }
+
+    const filteredHolders = goPlusData.holders.filter((h) => {
+      const addr = (h.address || '').toLowerCase();
+      const tag = (h.tag || '').toLowerCase();
+      if (!addr || BURN_ADDRESSES.has(addr) || lpAddresses.has(addr)) return false;
+      if (/uniswap|sushiswap|pancake|liquidity|pool|\blp\b|\bpair\b|burn|dead|null/.test(tag)) return false;
+      return true;
+    });
+
+    if (filteredHolders.length > 0) {
+      filteredHolders.sort((a, b) => Number(b.percent || 0) - Number(a.percent || 0));
+      top1Pct = Number(filteredHolders[0].percent || 0) * 100;
+      top10Pct = filteredHolders
+        .slice(0, 10)
+        .reduce((sum, h) => sum + Number(h.percent || 0) * 100, 0);
     }
   }
 
-  const filteredHolders = goPlusData.holders.filter((h) => {
-    const addr = (h.address || '').toLowerCase();
-    const tag = (h.tag || '').toLowerCase();
-    if (!addr || BURN_ADDRESSES.has(addr) || lpAddresses.has(addr)) return false;
-    if (/uniswap|sushiswap|pancake|liquidity|pool|\blp\b|\bpair\b|burn|dead|null/.test(tag)) return false;
-    return true;
-  });
-
-  if (filteredHolders.length === 0) return null;
-
-  filteredHolders.sort((a, b) => Number(b.percent || 0) - Number(a.percent || 0));
-
-  const top1Pct = Number(filteredHolders[0].percent || 0) * 100;
-  const top10Pct = filteredHolders
-    .slice(0, 10)
-    .reduce((sum, h) => sum + Number(h.percent || 0) * 100, 0);
-
-  if (top1Pct > 5 || top10Pct > 28) return null;
-
-  // Dev Holding via Chainstack + Infura HTTPS RPC pool
-  const devResult = await getDevHoldingViaRpc(lowerToken, goPlusData.creator_address);
-  if (!devResult || devResult.devPct > 5) return null;
+  // Fetch Dev Holding via Chainstack + Infura RPC for display (non-blocking)
+  let devStatus = 'N/A';
+  try {
+    const devResult = await getDevHoldingViaRpc(lowerToken, goPlusData.creator_address);
+    if (devResult) devStatus = devResult.label;
+  } catch {
+    devStatus = 'N/A';
+  }
 
   return {
     buyTaxPct,
     sellTaxPct,
     top1Pct,
     top10Pct,
-    devStatus: devResult.label,
+    devStatus,
   };
 }
 
@@ -935,9 +931,14 @@ function buildAlertMessage(pair, security) {
   const mc = Number(pair.marketCap || pair.fdv || 0);
   const lp = Number(pair.liquidity?.usd || 0);
   const vol1h = Number(pair.volume?.h1 || 0);
-  const ageMins = Math.round((Date.now() - Number(pair.pairCreatedAt)) / 60000);
+  const ageStr = formatTokenAge(pair.pairCreatedAt);
   const buys = Number(pair.txns?.h1?.buys || 0);
   const sells = Number(pair.txns?.h1?.sells || 0);
+
+  const buyTaxStr = security.buyTaxPct !== null ? `${security.buyTaxPct.toFixed(1)}%` : 'N/A';
+  const sellTaxStr = security.sellTaxPct !== null ? `${security.sellTaxPct.toFixed(1)}%` : 'N/A';
+  const top10Str = security.top10Pct !== null ? `${security.top10Pct.toFixed(1)}%` : 'N/A';
+  const top1Str = security.top1Pct !== null ? `${security.top1Pct.toFixed(2)}%` : 'N/A';
 
   const uniswapUrl = `https://app.uniswap.org/swap?outputCurrency=${tokenAddress}&chain=ethereum`;
   const dexScreenerUrl = `https://dexscreener.com/ethereum/${tokenAddress}`;
@@ -945,14 +946,14 @@ function buildAlertMessage(pair, security) {
   const etherscanUrl = `https://etherscan.io/token/${tokenAddress}`;
 
   return [
-    `🔵🚨 <b>ETHEREUM ALPHA ALERT!</b> 🚨🔵`,
+    `🔵🚨 <b>ETH ALPHA ALERT!</b> 🚨🔵`,
     ``,
     `🪙 <b>Token:</b> ${name} (<b>$${symbol}</b>)`,
-    `💰 <b>MC:</b> ${formatUsd(mc)}  |  ⏱ <b>Age:</b> ${ageMins}m`,
+    `💰 <b>MC:</b> ${formatUsd(mc)}  |  ⏱ <b>Age:</b> ${ageStr}`,
     `💧 <b>LP:</b> ${formatUsd(lp)}  |  📊 <b>Vol 1h:</b> ${formatUsd(vol1h)}`,
     `🟢 <b>Buys/Sells (1h):</b> ${buys} / ${sells}`,
-    `🛡 <b>Buy/Sell Tax:</b> ${security.buyTaxPct.toFixed(1)}% / ${security.sellTaxPct.toFixed(1)}%`,
-    `🐋 <b>Top 10:</b> ${security.top10Pct.toFixed(1)}%  |  <b>Top 1:</b> ${security.top1Pct.toFixed(2)}%`,
+    `🛡 <b>Buy/Sell Tax:</b> ${buyTaxStr} / ${sellTaxStr}`,
+    `🐋 <b>Top 10:</b> ${top10Str}  |  <b>Top 1:</b> ${top1Str}`,
     `👨‍💻 <b>Dev:</b> ${security.devStatus}`,
     ``,
     `📋 <b>CA:</b> <code>${tokenAddress}</code>`,
@@ -968,11 +969,11 @@ function activateSleepMode() {
   console.log('😴 Alert sent! Entering 15-minute full scan sleep to conserve RPC & prevent spam...');
   sleepTimeout = setTimeout(() => {
     isSleeping = false;
-    console.log('⏰ 15-minute sleep ended. Resuming Ethereum Alpha scanning...');
+    console.log('⏰ 15-minute sleep ended. Resuming ETH Alpha Alert scanning...');
   }, SLEEP_DURATION_MS);
 }
 
-// ==================== Main Scanner Loop ====================
+// ==================== Main Scanner Loop (Top 1 Pick by Vol 1h -> Liquidity) ====================
 async function runScanner() {
   if (isSleeping || isScanning) return;
   isScanning = true;
@@ -981,27 +982,29 @@ async function runScanner() {
     console.log('🔍 Scanning Ethereum Mainnet (WSS + DexScreener + GeckoTerminal)...');
     const { candidates, geckoPoolsMap } = await fetchCandidateAddresses();
     if (candidates.length === 0) {
-      console.log(`ℹ️ No mature candidates yet (WSS watching ${wssDiscoveredTokens.size} token(s)).`);
+      console.log('ℹ️ No new Ethereum candidates found.');
       return;
     }
 
-    console.log(`🔎 Evaluating ${candidates.length} candidate(s) (WSS queue: ${wssDiscoveredTokens.size})...`);
-
     const bestPairs = await fetchBestDexPairs(candidates, geckoPoolsMap);
 
-    // Gate 1 filtering
-    const gate1Passed = [];
-    for (const [addr, pair] of bestPairs.entries()) {
-      if (alertedTokens.has(addr)) continue;
-      if (passesGoldenFilter(pair)) {
-        gate1Passed.push(pair);
-      }
-    }
+    // Exclude already alerted tokens and rank by highest 1h volume, then highest liquidity
+    const rankedPairs = Array.from(bestPairs.entries())
+      .filter(([addr]) => !alertedTokens.has(addr))
+      .map(([, pair]) => pair)
+      .sort((a, b) => {
+        const volDiff = Number(b.volume?.h1 || 0) - Number(a.volume?.h1 || 0);
+        if (volDiff !== 0) return volDiff;
+        return Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0);
+      });
 
-    console.log(`✅ Gate 1 passed: ${gate1Passed.length} token(s) out of ${bestPairs.size} evaluated.`);
+    console.log(`📊 Ranked ${rankedPairs.length} candidate(s) by 1h Volume & Liquidity.`);
 
-    // Gate 2 security filtering (sequential to stop immediately on first valid alert)
-    for (const pair of gate1Passed) {
+    if (rankedPairs.length === 0) return;
+
+    // Inspect #1 pick first; if honeypot or 100% tax, automatically fall through to #2, #3, etc.
+    for (let idx = 0; idx < rankedPairs.length; idx++) {
+      const pair = rankedPairs[idx];
       const target = pair._targetToken || pair.baseToken;
       const tokenAddr = target.address;
       const lowerAddr = tokenAddr.toLowerCase();
@@ -1009,9 +1012,11 @@ async function runScanner() {
       if (alertedTokens.has(lowerAddr)) continue;
 
       try {
-        const security = await checkTokenSecurity(tokenAddr, pair.pairAddress);
+        console.log(`🔎 Checking #${idx + 1} pick: $${target.symbol} | Vol 1h: ${formatUsd(pair.volume?.h1)} | LP: ${formatUsd(pair.liquidity?.usd)}`);
+        const security = await checkBasicSecurity(tokenAddr, pair.pairAddress);
+
         if (!security) {
-          console.log(`🚫 Gate 2 rejected: $${target.symbol} (${tokenAddr})`);
+          console.log(`🚫 Honeypot / 100% Tax rejected (#${idx + 1}): $${target.symbol} (${tokenAddr}) — moving to next...`);
           continue;
         }
 
@@ -1035,9 +1040,9 @@ async function runScanner() {
             });
           }
 
-          console.log(`🚀 ALPHA ALERT SENT: $${target.symbol} (${tokenAddr})`);
+          console.log(`🚀 ETH ALPHA ALERT SENT (#${idx + 1} Pick): $${target.symbol} (${tokenAddr})`);
           activateSleepMode();
-          break; // Stop immediately after 1 alert to save RPC & avoid spam
+          break; // Send only the Top 1 valid pick, then sleep 15 minutes
         }
       } catch (err) {
         console.error(`⚠️ Error checking token ${tokenAddr}:`, err.message);
@@ -1058,7 +1063,6 @@ async function runMultiplierTracker() {
   try {
     const now = Date.now();
 
-    // Prune expired tokens (> 24h)
     for (const [addr, info] of trackedTokens.entries()) {
       if (now - info.alertedAt > MAX_TRACKED_AGE_MS) {
         trackedTokens.delete(addr);
@@ -1125,7 +1129,7 @@ async function runMultiplierTracker() {
 
 // ==================== Boot ====================
 (async () => {
-  console.log(`🔵 Ethereum Alpha Bot initialized with HTTPS RPCs: [${rpcPool.map((p) => p.name).join(', ')}]`);
+  console.log(`🔵 ETH Alpha Alert initialized with HTTPS RPCs: [${rpcPool.map((p) => p.name).join(', ')}]`);
   await connectWss();
 
   runScanner();
