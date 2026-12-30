@@ -16,14 +16,16 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !ETH_RPC_URL) {
   process.exit(1);
 }
 
-const SCAN_INTERVAL_MS = 85 * 1000;         // 85 seconds
-const TRACKER_INTERVAL_MS = 85 * 1000;      // 85 seconds
-const SLEEP_DURATION_MS = 15 * 60 * 1000;   // 15 minutes
+const SCAN_INTERVAL_MS = 85 * 1000;            // 85 seconds
+const TRACKER_INTERVAL_MS = 85 * 1000;         // 85 seconds
+const SLEEP_DURATION_MS = 15 * 60 * 1000;      // 15 minutes
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune tracked tokens after 24h
 
 const WETH_ADDRESS = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
 const IGNORED_TOKENS = new Set([
   WETH_ADDRESS,
+  '0x0000000000000000000000000000000000000000', // Native ETH (e.g. Uniswap V4)
+  '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', // Native ETH placeholder
   '0xdac17f958d2ee523a2206206994597c13d831ec7', // USDT
   '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', // USDC
   '0x6b175474e89094c44da98b954eedeac495271d0f', // DAI
@@ -44,12 +46,18 @@ const DEX_HEADERS = {
   'Accept': 'application/json',
 };
 
+const GECKO_HEADERS = {
+  'User-Agent': 'Mozilla/5.0',
+  'Accept': 'application/json;version=20230302',
+};
+
 // ==================== State ====================
 let isSleeping = false;
 let sleepTimeout = null;
 let isScanning = false;
 let isTracking = false;
 let dexCooldownUntil = 0;
+let geckoCooldownUntil = 0;
 
 const alertedTokens = new Set(); // Lowercase contract addresses
 const trackedTokens = new Map(); // Lowercase address -> { symbol, address, pairAddress, entryMc, alertedAt, messageId, lastMilestone }
@@ -139,7 +147,13 @@ function isValidEthAddress(addr) {
   return typeof addr === 'string' && /^0x[a-fA-F0-9]{40}$/.test(addr);
 }
 
-// ==================== DexScreener API with 429 Protection ====================
+function extractTokenFromGeckoId(id) {
+  if (typeof id !== 'string') return null;
+  const cleaned = id.replace(/^eth_/i, '');
+  return isValidEthAddress(cleaned) ? cleaned.toLowerCase() : null;
+}
+
+// ==================== DexScreener & GeckoTerminal APIs with 429 Protection ====================
 async function dexGet(url) {
   if (Date.now() < dexCooldownUntil) {
     const waitSec = Math.ceil((dexCooldownUntil - Date.now()) / 1000);
@@ -161,6 +175,31 @@ async function dexGet(url) {
       return null;
     }
     console.error(`⚠️ DexScreener error (${url}):`, err.message);
+    return null;
+  }
+}
+
+async function geckoGet(url) {
+  if (Date.now() < geckoCooldownUntil) {
+    const waitSec = Math.ceil((geckoCooldownUntil - Date.now()) / 1000);
+    console.warn(`⏳ GeckoTerminal cooldown active (${waitSec}s remaining)`);
+    return null;
+  }
+
+  try {
+    const res = await axios.get(url, {
+      headers: GECKO_HEADERS,
+      timeout: 15000,
+    });
+    return res.data;
+  } catch (err) {
+    if (err.response && err.response.status === 429) {
+      const retryAfter = Number(err.response.headers['retry-after']) || 60;
+      geckoCooldownUntil = Date.now() + retryAfter * 1000;
+      console.warn(`⚠️ GeckoTerminal 429 Rate Limited! Cooling down for ${retryAfter}s.`);
+      return null;
+    }
+    console.error(`⚠️ GeckoTerminal error (${url}):`, err.message);
     return null;
   }
 }
@@ -247,11 +286,13 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
   }
 }
 
-// ==================== Gate 1: DexScreener Discovery & Golden Filter ====================
+// ==================== Gate 1: DexScreener + GeckoTerminal Discovery & Filter ====================
 async function fetchCandidateAddresses() {
-  const [boosts, profiles, searchWeth] = await Promise.all([
+  const [boosts, profiles, geckoNew, geckoTrending, searchWeth] = await Promise.all([
     dexGet('https://api.dexscreener.com/token-boosts/latest/v1'),
     dexGet('https://api.dexscreener.com/token-profiles/latest/v1'),
+    geckoGet('https://api.geckoterminal.com/api/v2/networks/eth/new_pools'),
+    geckoGet('https://api.geckoterminal.com/api/v2/networks/eth/trending_pools'),
     dexGet('https://api.dexscreener.com/latest/dex/search?q=WETH'),
   ]);
 
@@ -264,6 +305,7 @@ async function fetchCandidateAddresses() {
     addressSet.add(lower);
   };
 
+  // 1. DexScreener boosts & profiles (Ethereum only)
   if (Array.isArray(boosts)) {
     for (const item of boosts) {
       if (item.chainId === 'ethereum') addAddress(item.tokenAddress);
@@ -276,6 +318,27 @@ async function fetchCandidateAddresses() {
     }
   }
 
+  // 2. GeckoTerminal newest Ethereum pools
+  if (geckoNew && Array.isArray(geckoNew.data)) {
+    for (const pool of geckoNew.data) {
+      const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
+      const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
+      if (baseAddr) addAddress(baseAddr);
+      if (quoteAddr) addAddress(quoteAddr);
+    }
+  }
+
+  // 3. GeckoTerminal trending Ethereum pools
+  if (geckoTrending && Array.isArray(geckoTrending.data)) {
+    for (const pool of geckoTrending.data) {
+      const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
+      const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
+      if (baseAddr) addAddress(baseAddr);
+      if (quoteAddr) addAddress(quoteAddr);
+    }
+  }
+
+  // 4. DexScreener WETH search fallback
   if (searchWeth && Array.isArray(searchWeth.pairs)) {
     for (const pair of searchWeth.pairs) {
       if (pair.chainId !== 'ethereum') continue;
@@ -297,16 +360,20 @@ function passesGoldenFilter(pair) {
   if (!pair || pair.chainId !== 'ethereum') return false;
   if (!pair.pairCreatedAt) return false;
 
+  // Age between 15 minutes and 180 minutes (3 hours)
   const ageMinutes = (Date.now() - Number(pair.pairCreatedAt)) / 60000;
-  if (ageMinutes < 15 || ageMinutes > 60) return false;
+  if (ageMinutes < 15 || ageMinutes > 180) return false;
 
+  // At least 25 buys in the last hour & buys > sells
   const buys = Number(pair.txns?.h1?.buys || 0);
   const sells = Number(pair.txns?.h1?.sells || 0);
-  if (buys < 60 || buys <= sells) return false;
+  if (buys < 25 || buys <= sells) return false;
 
+  // 1h volume >= $15,000
   const vol1h = Number(pair.volume?.h1 || 0);
-  if (vol1h <= 25000) return false;
+  if (vol1h < 15000) return false;
 
+  // Liquidity >= $10,000
   const lpUsd = Number(pair.liquidity?.usd || 0);
   if (lpUsd < 10000) return false;
 
@@ -447,6 +514,8 @@ async function runScanner() {
       console.log('ℹ️ No new Ethereum candidates found.');
       return;
     }
+
+    console.log(`🔎 Checking ${candidates.length} unique Ethereum candidate(s) via DexScreener Batch...`);
 
     // Single batch request to DexScreener (up to 30 addresses)
     const batchData = await dexGet(`https://api.dexscreener.com/latest/dex/tokens/${candidates.join(',')}`);
