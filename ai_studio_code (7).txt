@@ -1,0 +1,13 @@
+{
+  "name": "eth-alpha-sniper-bot",
+  "version": "1.0.0",
+  "description": "Ethereum Mainnet Alpha Token Scanner & Multiplier Tracker Bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "dotenv": "^16.4.7"
+  }
+}
