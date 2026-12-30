@@ -20,6 +20,7 @@ const SCAN_INTERVAL_MS = 85 * 1000;            // 85 seconds
 const TRACKER_INTERVAL_MS = 85 * 1000;         // 85 seconds
 const SLEEP_DURATION_MS = 15 * 60 * 1000;      // 15 minutes
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune tracked tokens after 24h
+const DEX_CHUNK_SIZE = 5;                      // Small chunks prevent DexScreener's 30-pair cap truncation
 
 const WETH_ADDRESS = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
 const IGNORED_TOKENS = new Set([
@@ -151,6 +152,40 @@ function extractTokenFromGeckoId(id) {
   if (typeof id !== 'string') return null;
   const cleaned = id.replace(/^eth_/i, '');
   return isValidEthAddress(cleaned) ? cleaned.toLowerCase() : null;
+}
+
+function normalizeGeckoPoolToPair(pool, targetAddress) {
+  const attrs = pool?.attributes;
+  if (!attrs || !attrs.address) return null;
+
+  const createdMs = attrs.pool_created_at ? Date.parse(attrs.pool_created_at) : 0;
+  const rawName = (attrs.name || 'UNKNOWN / WETH').split('/')[0].trim();
+
+  return {
+    chainId: 'ethereum',
+    pairAddress: attrs.address,
+    pairCreatedAt: Number.isFinite(createdMs) ? createdMs : 0,
+    marketCap: Number(attrs.market_cap_usd || attrs.fdv_usd || 0),
+    fdv: Number(attrs.fdv_usd || 0),
+    liquidity: { usd: Number(attrs.reserve_in_usd || 0) },
+    volume: { h1: Number(attrs.volume_usd?.h1 || 0) },
+    txns: {
+      h1: {
+        buys: Number(attrs.transactions?.h1?.buys || 0),
+        sells: Number(attrs.transactions?.h1?.sells || 0),
+      },
+    },
+    baseToken: {
+      address: targetAddress,
+      name: rawName,
+      symbol: rawName,
+    },
+    _targetToken: {
+      address: targetAddress,
+      name: rawName,
+      symbol: rawName,
+    },
+  };
 }
 
 // ==================== DexScreener & GeckoTerminal APIs with 429 Protection ====================
@@ -286,7 +321,7 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
   }
 }
 
-// ==================== Gate 1: DexScreener + GeckoTerminal Discovery & Filter ====================
+// ==================== Gate 1: Discovery & Full Evaluation ====================
 async function fetchCandidateAddresses() {
   const [boosts, profiles, geckoNew, geckoTrending, searchWeth] = await Promise.all([
     dexGet('https://api.dexscreener.com/token-boosts/latest/v1'),
@@ -297,12 +332,16 @@ async function fetchCandidateAddresses() {
   ]);
 
   const addressSet = new Set();
+  const geckoPoolsMap = new Map();
 
-  const addAddress = (addr) => {
+  const addAddress = (addr, geckoPool = null) => {
     if (!isValidEthAddress(addr)) return;
     const lower = addr.toLowerCase();
     if (IGNORED_TOKENS.has(lower) || alertedTokens.has(lower)) return;
     addressSet.add(lower);
+    if (geckoPool && !geckoPoolsMap.has(lower)) {
+      geckoPoolsMap.set(lower, geckoPool);
+    }
   };
 
   // 1. DexScreener boosts & profiles (Ethereum only)
@@ -323,8 +362,8 @@ async function fetchCandidateAddresses() {
     for (const pool of geckoNew.data) {
       const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
       const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
-      if (baseAddr) addAddress(baseAddr);
-      if (quoteAddr) addAddress(quoteAddr);
+      if (baseAddr) addAddress(baseAddr, pool);
+      if (quoteAddr) addAddress(quoteAddr, pool);
     }
   }
 
@@ -333,8 +372,8 @@ async function fetchCandidateAddresses() {
     for (const pool of geckoTrending.data) {
       const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
       const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
-      if (baseAddr) addAddress(baseAddr);
-      if (quoteAddr) addAddress(quoteAddr);
+      if (baseAddr) addAddress(baseAddr, pool);
+      if (quoteAddr) addAddress(quoteAddr, pool);
     }
   }
 
@@ -353,21 +392,95 @@ async function fetchCandidateAddresses() {
     }
   }
 
-  return Array.from(addressSet).slice(0, 30);
+  return {
+    candidates: Array.from(addressSet).slice(0, 30),
+    geckoPoolsMap,
+  };
+}
+
+function recordPairsIntoMap(pairs, targetSet, bestPairs) {
+  for (const pair of pairs) {
+    if (!pair || pair.chainId !== 'ethereum') continue;
+
+    const baseAddr = pair.baseToken?.address?.toLowerCase();
+    const quoteAddr = pair.quoteToken?.address?.toLowerCase();
+
+    let matchedAddr = null;
+    let targetToken = null;
+
+    if (baseAddr && targetSet.has(baseAddr)) {
+      matchedAddr = baseAddr;
+      targetToken = pair.baseToken;
+    } else if (quoteAddr && targetSet.has(quoteAddr)) {
+      matchedAddr = quoteAddr;
+      targetToken = pair.quoteToken;
+    }
+
+    if (!matchedAddr || !targetToken) continue;
+
+    const existing = bestPairs.get(matchedAddr);
+    const currLp = Number(pair.liquidity?.usd || 0);
+    const prevLp = existing ? Number(existing.liquidity?.usd || 0) : -1;
+
+    if (currLp > prevLp) {
+      bestPairs.set(matchedAddr, { ...pair, _targetToken: targetToken });
+    }
+  }
+}
+
+async function fetchBestDexPairs(candidates, geckoPoolsMap) {
+  const bestPairs = new Map();
+  const candidateSet = new Set(candidates);
+
+  // Query DexScreener /tokens/v1/ethereum in chunks of 5 so the 30-pair limit never drops tokens
+  for (let i = 0; i < candidates.length; i += DEX_CHUNK_SIZE) {
+    const chunk = candidates.slice(i, i + DEX_CHUNK_SIZE);
+    const raw = await dexGet(`https://api.dexscreener.com/tokens/v1/ethereum/${chunk.join(',')}`);
+    const pairs = Array.isArray(raw) ? raw : Array.isArray(raw?.pairs) ? raw.pairs : [];
+
+    recordPairsIntoMap(pairs, candidateSet, bestPairs);
+
+    // If a chunk was crowded (>= 25 pairs) and missed a token, fetch that missing token individually
+    if (pairs.length >= 25) {
+      for (const addr of chunk) {
+        if (!bestPairs.has(addr)) {
+          await sleep(150);
+          const singleRaw = await dexGet(`https://api.dexscreener.com/tokens/v1/ethereum/${addr}`);
+          const singlePairs = Array.isArray(singleRaw) ? singleRaw : Array.isArray(singleRaw?.pairs) ? singleRaw.pairs : [];
+          recordPairsIntoMap(singlePairs, candidateSet, bestPairs);
+        }
+      }
+    }
+
+    if (i + DEX_CHUNK_SIZE < candidates.length) {
+      await sleep(150);
+    }
+  }
+
+  // Fallback to GeckoTerminal pool data for any brand-new token not yet indexed on DexScreener
+  for (const addr of candidates) {
+    if (!bestPairs.has(addr) && geckoPoolsMap.has(addr)) {
+      const normalized = normalizeGeckoPoolToPair(geckoPoolsMap.get(addr), addr);
+      if (normalized) {
+        bestPairs.set(addr, normalized);
+      }
+    }
+  }
+
+  return bestPairs;
 }
 
 function passesGoldenFilter(pair) {
   if (!pair || pair.chainId !== 'ethereum') return false;
   if (!pair.pairCreatedAt) return false;
 
-  // Age between 15 minutes and 180 minutes (3 hours)
+  // Age between 15 minutes and 240 minutes (4 hours)
   const ageMinutes = (Date.now() - Number(pair.pairCreatedAt)) / 60000;
-  if (ageMinutes < 15 || ageMinutes > 180) return false;
+  if (ageMinutes < 15 || ageMinutes > 240) return false;
 
-  // At least 25 buys in the last hour & buys > sells
+  // At least 15 buys in the last hour (strict buys > sells removed)
   const buys = Number(pair.txns?.h1?.buys || 0);
-  const sells = Number(pair.txns?.h1?.sells || 0);
-  if (buys < 25 || buys <= sells) return false;
+  if (buys < 15) return false;
 
   // 1h volume >= $15,000
   const vol1h = Number(pair.volume?.h1 || 0);
@@ -459,9 +572,10 @@ async function checkTokenSecurity(tokenAddress, pairAddress) {
 
 // ==================== Alert Builder & Sleep Trigger ====================
 function buildAlertMessage(pair, security) {
-  const tokenAddress = pair.baseToken.address;
-  const name = escapeHtml(pair.baseToken.name || 'Unknown');
-  const symbol = escapeHtml(pair.baseToken.symbol || 'UNKNOWN');
+  const target = pair._targetToken || pair.baseToken;
+  const tokenAddress = target.address;
+  const name = escapeHtml(target.name || 'Unknown');
+  const symbol = escapeHtml(target.symbol || 'UNKNOWN');
   const mc = Number(pair.marketCap || pair.fdv || 0);
   const lp = Number(pair.liquidity?.usd || 0);
   const vol1h = Number(pair.volume?.h1 || 0);
@@ -509,35 +623,15 @@ async function runScanner() {
 
   try {
     console.log('🔍 Scanning Ethereum Mainnet for fresh Alpha tokens...');
-    const candidates = await fetchCandidateAddresses();
+    const { candidates, geckoPoolsMap } = await fetchCandidateAddresses();
     if (candidates.length === 0) {
       console.log('ℹ️ No new Ethereum candidates found.');
       return;
     }
 
-    console.log(`🔎 Checking ${candidates.length} unique Ethereum candidate(s) via DexScreener Batch...`);
+    console.log(`🔎 Evaluating all ${candidates.length} discovered Ethereum candidate(s)...`);
 
-    // Single batch request to DexScreener (up to 30 addresses)
-    const batchData = await dexGet(`https://api.dexscreener.com/latest/dex/tokens/${candidates.join(',')}`);
-    if (!batchData || !Array.isArray(batchData.pairs)) return;
-
-    // Pick highest-liquidity Ethereum pair for each candidate token
-    const candidateSet = new Set(candidates);
-    const bestPairs = new Map();
-
-    for (const pair of batchData.pairs) {
-      if (pair.chainId !== 'ethereum') continue;
-      const baseAddr = pair.baseToken?.address?.toLowerCase();
-      if (!baseAddr || !candidateSet.has(baseAddr)) continue;
-
-      const existing = bestPairs.get(baseAddr);
-      const currLp = Number(pair.liquidity?.usd || 0);
-      const prevLp = existing ? Number(existing.liquidity?.usd || 0) : -1;
-
-      if (currLp > prevLp) {
-        bestPairs.set(baseAddr, pair);
-      }
-    }
+    const bestPairs = await fetchBestDexPairs(candidates, geckoPoolsMap);
 
     // Gate 1 filtering
     const gate1Passed = [];
@@ -552,7 +646,8 @@ async function runScanner() {
 
     // Gate 2 security filtering (sequential to stop immediately on first valid alert)
     for (const pair of gate1Passed) {
-      const tokenAddr = pair.baseToken.address;
+      const target = pair._targetToken || pair.baseToken;
+      const tokenAddr = target.address;
       const lowerAddr = tokenAddr.toLowerCase();
 
       if (alertedTokens.has(lowerAddr)) continue;
@@ -560,7 +655,7 @@ async function runScanner() {
       try {
         const security = await checkTokenSecurity(tokenAddr, pair.pairAddress);
         if (!security) {
-          console.log(`🚫 Gate 2 rejected: $${pair.baseToken.symbol} (${tokenAddr})`);
+          console.log(`🚫 Gate 2 rejected: $${target.symbol} (${tokenAddr})`);
           continue;
         }
 
@@ -573,7 +668,7 @@ async function runScanner() {
 
           if (entryMc > 0) {
             trackedTokens.set(lowerAddr, {
-              symbol: pair.baseToken.symbol || 'TOKEN',
+              symbol: target.symbol || 'TOKEN',
               address: tokenAddr,
               pairAddress: pair.pairAddress,
               entryMc,
@@ -583,7 +678,7 @@ async function runScanner() {
             });
           }
 
-          console.log(`🚀 ALPHA ALERT SENT: $${pair.baseToken.symbol} (${tokenAddr})`);
+          console.log(`🚀 ALPHA ALERT SENT: $${target.symbol} (${tokenAddr})`);
           activateSleepMode();
           break; // Stop immediately after 1 alert to save Infura RPC & avoid spam
         }
@@ -616,59 +711,55 @@ async function runMultiplierTracker() {
     if (trackedTokens.size === 0) return;
 
     const allAddresses = Array.from(trackedTokens.keys());
+    const trackedSet = new Set(allAddresses);
+    const bestPairs = new Map();
 
-    // Batch in chunks of 30
-    for (let i = 0; i < allAddresses.length; i += 30) {
-      const chunk = allAddresses.slice(i, i + 30);
-      const batchData = await dexGet(`https://api.dexscreener.com/latest/dex/tokens/${chunk.join(',')}`);
-      if (!batchData || !Array.isArray(batchData.pairs)) continue;
+    // Query in chunks of 5 to avoid 30-pair cap
+    for (let i = 0; i < allAddresses.length; i += DEX_CHUNK_SIZE) {
+      const chunk = allAddresses.slice(i, i + DEX_CHUNK_SIZE);
+      const raw = await dexGet(`https://api.dexscreener.com/tokens/v1/ethereum/${chunk.join(',')}`);
+      const pairs = Array.isArray(raw) ? raw : Array.isArray(raw?.pairs) ? raw.pairs : [];
 
-      const bestPairs = new Map();
-      for (const pair of batchData.pairs) {
-        if (pair.chainId !== 'ethereum') continue;
-        const baseAddr = pair.baseToken?.address?.toLowerCase();
-        if (!baseAddr || !trackedTokens.has(baseAddr)) continue;
+      recordPairsIntoMap(pairs, trackedSet, bestPairs);
 
-        const existing = bestPairs.get(baseAddr);
-        const currLp = Number(pair.liquidity?.usd || 0);
-        const prevLp = existing ? Number(existing.liquidity?.usd || 0) : -1;
-        if (currLp > prevLp) bestPairs.set(baseAddr, pair);
+      if (i + DEX_CHUNK_SIZE < allAddresses.length) {
+        await sleep(150);
+      }
+    }
+
+    for (const [addr, pair] of bestPairs.entries()) {
+      const info = trackedTokens.get(addr);
+      if (!info) continue;
+
+      const currentMc = Number(pair.marketCap || pair.fdv || 0);
+      if (currentMc <= 0 || info.entryMc <= 0) continue;
+
+      const multiplier = currentMc / info.entryMc;
+
+      // Find highest milestone reached beyond lastMilestone
+      let highestReached = null;
+      for (const m of MILESTONES) {
+        if (m > info.lastMilestone && multiplier >= m) {
+          highestReached = m;
+        }
       }
 
-      for (const [addr, pair] of bestPairs.entries()) {
-        const info = trackedTokens.get(addr);
-        if (!info) continue;
-
-        const currentMc = Number(pair.marketCap || pair.fdv || 0);
-        if (currentMc <= 0 || info.entryMc <= 0) continue;
-
-        const multiplier = currentMc / info.entryMc;
-
-        // Find highest milestone reached beyond lastMilestone
-        let highestReached = null;
-        for (const m of MILESTONES) {
-          if (m > info.lastMilestone && multiplier >= m) {
-            highestReached = m;
-          }
+      // Handle >100x in steps of 50x
+      if (multiplier >= 150) {
+        const step50 = Math.floor(multiplier / 50) * 50;
+        if (step50 > info.lastMilestone) {
+          highestReached = step50;
         }
+      }
 
-        // Handle >100x in steps of 50x
-        if (multiplier >= 150) {
-          const step50 = Math.floor(multiplier / 50) * 50;
-          if (step50 > info.lastMilestone) {
-            highestReached = step50;
-          }
-        }
+      if (highestReached) {
+        info.lastMilestone = highestReached;
+        const elapsed = formatElapsed(Date.now() - info.alertedAt);
+        const symbol = escapeHtml(info.symbol);
+        const updateMsg = `🔵 $${symbol} ${highestReached.toFixed(1)}x 💹 ${formatCompactNumber(info.entryMc)} ↗️ ${formatCompactNumber(currentMc)} in ${elapsed}`;
 
-        if (highestReached) {
-          info.lastMilestone = highestReached;
-          const elapsed = formatElapsed(Date.now() - info.alertedAt);
-          const symbol = escapeHtml(info.symbol);
-          const updateMsg = `🔵 $${symbol} ${highestReached.toFixed(1)}x 💹 ${formatCompactNumber(info.entryMc)} ↗️ ${formatCompactNumber(currentMc)} in ${elapsed}`;
-
-          await sendTelegramMessage(updateMsg, info.messageId);
-          console.log(`📈 Multiplier Alert: ${updateMsg}`);
-        }
+        await sendTelegramMessage(updateMsg, info.messageId);
+        console.log(`📈 Multiplier Alert: ${updateMsg}`);
       }
     }
   } catch (err) {
