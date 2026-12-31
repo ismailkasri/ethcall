@@ -37,11 +37,12 @@ const MAX_TOKEN_AGE_MS = 12 * 60 * 60 * 1000;   // Prune stale WSS cache after 1
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune multiplier tracking after 24h
 const DEX_CHUNK_SIZE = 5;                       // Prevent DexScreener 30-pair cap truncation
 
+const MAX_MARKET_CAP_USD = 10_000_000;          // Exclude mega-caps > $10M
+const MAX_LIQUIDITY_USD = 2_000_000;            // Exclude mega-LP / stablecoins > $2M
+
 const UNISWAP_V2_FACTORY = '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f';
 const UNISWAP_V3_FACTORY = '0x1F98431c8aD98523631AE4a59f267346ea31F984';
 
-const V2_PAIR_CREATED_TOPIC = ethers.id('PairCreated(address,address,address,uint256)');
-const V3_POOL_CREATED_TOPIC = ethers.id('PoolCreated(address,address,uint24,int24,address)');
 const V2_SWAP_TOPIC = ethers.id('Swap(address,uint256,uint256,uint256,uint256,address)');
 const V3_SWAP_TOPIC = ethers.id('Swap(address,address,int256,int256,uint160,uint128,int24)');
 
@@ -63,6 +64,7 @@ const QUOTE_TOKENS = new Set([
 
 const IGNORED_TOKENS = new Set([
   ...QUOTE_TOKENS,
+  '0xdc035d45d973e3ec169d2276ddab16f1e407384f', // USDS
   '0x0000000000000000000000000000000000000000', // Native ETH (e.g. Uniswap V4)
   '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', // Native ETH placeholder
   '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599', // WBTC
@@ -154,7 +156,6 @@ let swapSyncTimer = null;
 let currentSwapFilter = null;
 let currentSwapListener = null;
 let swapFilterDirty = false;
-let lastBackfillAt = 0;
 
 const alertedTokens = new Set(); // Lowercase contract addresses
 const trackedTokens = new Map(); // Lowercase address -> { symbol, address, pairAddress, entryMc, alertedAt, messageId, lastMilestone }
@@ -280,7 +281,7 @@ function normalizeGeckoPoolToPair(pool, targetAddress) {
   };
 }
 
-// ==================== WSS Real-Time Factory & Swap Monitor (Chainstack + Infura Failover) ====================
+// ==================== WSS Real-Time Factory & Swap Monitor (Live Only, No Archive Backfill) ====================
 function registerDiscoveredPool(token0, token1, poolAddress, isV3, createdAt = Date.now(), isLive = false) {
   if (!isValidEthAddress(token0) || !isValidEthAddress(token1) || !isValidEthAddress(poolAddress)) return;
 
@@ -395,53 +396,6 @@ function syncSwapSubscription() {
   }
 }
 
-async function backfillRecentPools() {
-  if (!wsProvider || Date.now() - lastBackfillAt < 10 * 60 * 1000) return;
-  lastBackfillAt = Date.now();
-
-  try {
-    const latestBlock = await wsProvider.getBlockNumber();
-    const totalLookback = 1800; // ~6 hours at ~12s/block
-    const chunkSize = 500;
-    const startBlock = Math.max(0, latestBlock - totalLookback);
-    let foundCount = 0;
-
-    for (let fromBlock = startBlock; fromBlock <= latestBlock; fromBlock += chunkSize) {
-      const toBlock = Math.min(latestBlock, fromBlock + chunkSize - 1);
-      const logs = await wsProvider.getLogs({
-        address: [UNISWAP_V2_FACTORY, UNISWAP_V3_FACTORY],
-        topics: [[V2_PAIR_CREATED_TOPIC, V3_POOL_CREATED_TOPIC]],
-        fromBlock,
-        toBlock,
-      });
-
-      for (const log of logs) {
-        const estimatedCreatedAt = Date.now() - Math.max(0, latestBlock - log.blockNumber) * 12000;
-        const addr = log.address.toLowerCase();
-
-        if (addr === UNISWAP_V2_FACTORY.toLowerCase()) {
-          const parsed = V2_IFACE.parseLog(log);
-          if (parsed) {
-            registerDiscoveredPool(parsed.args.token0, parsed.args.token1, parsed.args.pair, false, estimatedCreatedAt, false);
-            foundCount++;
-          }
-        } else if (addr === UNISWAP_V3_FACTORY.toLowerCase()) {
-          const parsed = V3_IFACE.parseLog(log);
-          if (parsed) {
-            registerDiscoveredPool(parsed.args.token0, parsed.args.token1, parsed.args.pool, true, estimatedCreatedAt, false);
-            foundCount++;
-          }
-        }
-      }
-    }
-
-    syncSwapSubscription();
-    console.log(`📜 WSS Backfill complete (${activeWssName}): scanned ~6h (${foundCount} V2/V3 pairs found, ${wssDiscoveredTokens.size} tokens queued).`);
-  } catch (err) {
-    console.warn('⚠️ WSS backfill warning (continuing with live events):', err.message);
-  }
-}
-
 function cleanupWssProvider() {
   if (wsHeartbeatTimer) {
     clearInterval(wsHeartbeatTimer);
@@ -528,8 +482,7 @@ async function connectWss() {
 
     swapSyncTimer = setInterval(syncSwapSubscription, 45000);
 
-    await backfillRecentPools();
-    console.log(`✅ ${endpoint.label} connected: monitoring Uniswap V2/V3 Factories & Swap buys in real time.`);
+    console.log(`✅ ${endpoint.label} connected: monitoring live Uniswap V2/V3 Factories & Swap buys.`);
   } catch (err) {
     console.error(`❌ Failed to connect ${endpoint.label}:`, err.message);
     cleanupWssProvider();
@@ -684,7 +637,7 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
   }
 }
 
-// ==================== Candidate Discovery (No Age/Min-Filter Restrictions) ====================
+// ==================== Candidate Discovery ====================
 async function fetchCandidateAddresses() {
   const now = Date.now();
 
@@ -718,7 +671,7 @@ async function fetchCandidateAddresses() {
     addressSet.add(lower);
   };
 
-  // 1. GeckoTerminal trending_pools & new_pools (highest volume/fresh ETH activity)
+  // 1. GeckoTerminal trending_pools & new_pools
   if (geckoTrending && Array.isArray(geckoTrending.data)) {
     for (const pool of geckoTrending.data) {
       const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
@@ -764,7 +717,7 @@ async function fetchCandidateAddresses() {
     }
   }
 
-  // 3. WSS discovered tokens (all ages, sorted by active Swap buys then newest)
+  // 3. WSS discovered tokens (sorted by active Swap buys then newest)
   const wssSorted = Array.from(wssDiscoveredTokens.entries())
     .sort((a, b) => (b[1].swapBuys - a[1].swapBuys) || (b[1].createdAt - a[1].createdAt));
 
@@ -973,7 +926,7 @@ function activateSleepMode() {
   }, SLEEP_DURATION_MS);
 }
 
-// ==================== Main Scanner Loop (Top 1 Pick by Vol 1h -> Liquidity) ====================
+// ==================== Main Scanner Loop (Top 1 Pick, Excl. Mega-Caps & Stablecoins) ====================
 async function runScanner() {
   if (isSleeping || isScanning) return;
   isScanning = true;
@@ -988,9 +941,15 @@ async function runScanner() {
 
     const bestPairs = await fetchBestDexPairs(candidates, geckoPoolsMap);
 
-    // Exclude already alerted tokens and rank by highest 1h volume, then highest liquidity
+    // Exclude already alerted tokens, mega-caps (MC/FDV > $10M), and mega-LP / stablecoins (LP > $2M)
     const rankedPairs = Array.from(bestPairs.entries())
-      .filter(([addr]) => !alertedTokens.has(addr))
+      .filter(([addr, pair]) => {
+        if (alertedTokens.has(addr)) return false;
+        const mcOrFdv = Math.max(Number(pair.marketCap || 0), Number(pair.fdv || 0));
+        const lpUsd = Number(pair.liquidity?.usd || 0);
+        if (mcOrFdv > MAX_MARKET_CAP_USD || lpUsd > MAX_LIQUIDITY_USD) return false;
+        return true;
+      })
       .map(([, pair]) => pair)
       .sort((a, b) => {
         const volDiff = Number(b.volume?.h1 || 0) - Number(a.volume?.h1 || 0);
@@ -998,7 +957,7 @@ async function runScanner() {
         return Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0);
       });
 
-    console.log(`📊 Ranked ${rankedPairs.length} candidate(s) by 1h Volume & Liquidity.`);
+    console.log(`📊 Ranked ${rankedPairs.length} candidate(s) (MC <= $10M, LP <= $2M) by 1h Volume & Liquidity.`);
 
     if (rankedPairs.length === 0) return;
 
