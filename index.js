@@ -33,7 +33,9 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || RAW_RPC_URLS.length === 0) {
 const SCAN_INTERVAL_MS = 85 * 1000;             // 85 seconds
 const TRACKER_INTERVAL_MS = 85 * 1000;          // 85 seconds
 const SLEEP_DURATION_MS = 15 * 60 * 1000;       // 15 minutes
-const MAX_TOKEN_AGE_MS = 12 * 60 * 60 * 1000;   // Prune stale WSS cache after 12h
+const MIN_TOKEN_AGE_MIN = 10;                   // 10 minutes
+const MAX_TOKEN_AGE_MIN = 1440;                 // 24 hours (1440 minutes)
+const MAX_TOKEN_AGE_MS = MAX_TOKEN_AGE_MIN * 60 * 1000;
 const MAX_TRACKED_AGE_MS = 24 * 60 * 60 * 1000; // Prune multiplier tracking after 24h
 const DEX_CHUNK_SIZE = 5;                       // Prevent DexScreener 30-pair cap truncation
 
@@ -224,11 +226,6 @@ function formatElapsed(ms) {
 function formatTokenAge(pairCreatedAt) {
   if (!pairCreatedAt || Number(pairCreatedAt) <= 0) return 'N/A';
   const totalMins = Math.max(0, Math.round((Date.now() - Number(pairCreatedAt)) / 60000));
-  if (totalMins >= 1440) {
-    const days = Math.floor(totalMins / 1440);
-    const hours = Math.floor((totalMins % 1440) / 60);
-    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-  }
   if (totalMins >= 60) {
     const hours = Math.floor(totalMins / 60);
     const mins = totalMins % 60;
@@ -637,11 +634,11 @@ async function sendTelegramMessage(text, replyToMessageId = null) {
   }
 }
 
-// ==================== Candidate Discovery ====================
+// ==================== Fresh Token Discovery (WSS + GeckoTerminal new_pools + DexScreener profiles) ====================
 async function fetchCandidateAddresses() {
   const now = Date.now();
 
-  // Prune WSS entries older than 12 hours or already alerted
+  // Prune WSS entries older than 24 hours or already alerted
   for (const [addr, meta] of wssDiscoveredTokens.entries()) {
     if (now - meta.createdAt > MAX_TOKEN_AGE_MS || alertedTokens.has(addr)) {
       wssDiscoveredTokens.delete(addr);
@@ -654,11 +651,9 @@ async function fetchCandidateAddresses() {
     }
   }
 
-  const [boosts, profiles, geckoNew, geckoTrending] = await Promise.all([
-    dexGet('https://api.dexscreener.com/token-boosts/latest/v1'),
-    dexGet('https://api.dexscreener.com/token-profiles/latest/v1'),
+  const [geckoNew, profiles] = await Promise.all([
     geckoGet('https://api.geckoterminal.com/api/v2/networks/eth/new_pools'),
-    geckoGet('https://api.geckoterminal.com/api/v2/networks/eth/trending_pools'),
+    dexGet('https://api.dexscreener.com/token-profiles/latest/v1'),
   ]);
 
   const addressSet = new Set();
@@ -671,23 +666,16 @@ async function fetchCandidateAddresses() {
     addressSet.add(lower);
   };
 
-  // 1. GeckoTerminal trending_pools & new_pools
-  if (geckoTrending && Array.isArray(geckoTrending.data)) {
-    for (const pool of geckoTrending.data) {
-      const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
-      const quoteAddr = extractTokenFromGeckoId(pool.relationships?.quote_token?.data?.id);
+  // 1. Live Chainstack WSS tokens (>= 10m old, sorted by Swap buys then newest)
+  const matureWss = Array.from(wssDiscoveredTokens.entries())
+    .filter(([, meta]) => now - meta.createdAt >= MIN_TOKEN_AGE_MIN * 60 * 1000)
+    .sort((a, b) => (b[1].swapBuys - a[1].swapBuys) || (b[1].createdAt - a[1].createdAt));
 
-      if (baseAddr && !IGNORED_TOKENS.has(baseAddr)) {
-        addCandidate(baseAddr);
-        if (!geckoPoolsMap.has(baseAddr)) geckoPoolsMap.set(baseAddr, pool);
-      }
-      if (quoteAddr && !IGNORED_TOKENS.has(quoteAddr)) {
-        addCandidate(quoteAddr);
-        if (!geckoPoolsMap.has(quoteAddr)) geckoPoolsMap.set(quoteAddr, pool);
-      }
-    }
+  for (const [addr] of matureWss) {
+    addCandidate(addr);
   }
 
+  // 2. GeckoTerminal new_pools (fresh Ethereum pools)
   if (geckoNew && Array.isArray(geckoNew.data)) {
     for (const pool of geckoNew.data) {
       const baseAddr = extractTokenFromGeckoId(pool.relationships?.base_token?.data?.id);
@@ -704,25 +692,11 @@ async function fetchCandidateAddresses() {
     }
   }
 
-  // 2. DexScreener boosts & profiles (Ethereum only)
-  if (Array.isArray(boosts)) {
-    for (const item of boosts) {
-      if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
-    }
-  }
-
+  // 3. DexScreener token-profiles/latest (Ethereum only)
   if (Array.isArray(profiles)) {
     for (const item of profiles) {
       if (item.chainId === 'ethereum') addCandidate(item.tokenAddress);
     }
-  }
-
-  // 3. WSS discovered tokens (sorted by active Swap buys then newest)
-  const wssSorted = Array.from(wssDiscoveredTokens.entries())
-    .sort((a, b) => (b[1].swapBuys - a[1].swapBuys) || (b[1].createdAt - a[1].createdAt));
-
-  for (const [addr] of wssSorted) {
-    addCandidate(addr);
   }
 
   return {
@@ -800,8 +774,8 @@ async function fetchBestDexPairs(candidates, geckoPoolsMap) {
   return bestPairs;
 }
 
-// ==================== Basic GoPlus Security + Optional RPC Info ====================
-async function checkBasicSecurity(tokenAddress, pairAddress) {
+// ==================== GoPlus Security (Not Honeypot & Taxes <= 5%) + RPC Display ====================
+async function checkSecurity(tokenAddress, pairAddress) {
   const lowerToken = tokenAddress.toLowerCase();
   const url = `https://api.gopluslabs.io/api/v1/token_security/1?contract_addresses=${lowerToken}`;
 
@@ -816,16 +790,31 @@ async function checkBasicSecurity(tokenAddress, pairAddress) {
 
   if (!goPlusData) return null;
 
-  // Reject only honeypots and 100% tax traps
+  // Must not be a honeypot and buy/sell taxes must be <= 5%
   if (goPlusData.is_honeypot === '1') return null;
 
-  const hasBuyTax = goPlusData.buy_tax !== undefined && goPlusData.buy_tax !== '';
-  const hasSellTax = goPlusData.sell_tax !== undefined && goPlusData.sell_tax !== '';
-  const buyTaxPct = hasBuyTax ? Number(goPlusData.buy_tax) * 100 : null;
-  const sellTaxPct = hasSellTax ? Number(goPlusData.sell_tax) * 100 : null;
+  if (
+    goPlusData.buy_tax === undefined ||
+    goPlusData.buy_tax === '' ||
+    goPlusData.sell_tax === undefined ||
+    goPlusData.sell_tax === ''
+  ) {
+    return null;
+  }
 
-  if (buyTaxPct !== null && (Number.isNaN(buyTaxPct) || buyTaxPct >= 100 || buyTaxPct < 0)) return null;
-  if (sellTaxPct !== null && (Number.isNaN(sellTaxPct) || sellTaxPct >= 100 || sellTaxPct < 0)) return null;
+  const buyTaxPct = Number(goPlusData.buy_tax) * 100;
+  const sellTaxPct = Number(goPlusData.sell_tax) * 100;
+
+  if (
+    Number.isNaN(buyTaxPct) ||
+    Number.isNaN(sellTaxPct) ||
+    buyTaxPct < 0 ||
+    sellTaxPct < 0 ||
+    buyTaxPct > 5 ||
+    sellTaxPct > 5
+  ) {
+    return null;
+  }
 
   // Compute Top 10 & Top 1 for alert display (non-blocking)
   let top1Pct = null;
@@ -888,8 +877,6 @@ function buildAlertMessage(pair, security) {
   const buys = Number(pair.txns?.h1?.buys || 0);
   const sells = Number(pair.txns?.h1?.sells || 0);
 
-  const buyTaxStr = security.buyTaxPct !== null ? `${security.buyTaxPct.toFixed(1)}%` : 'N/A';
-  const sellTaxStr = security.sellTaxPct !== null ? `${security.sellTaxPct.toFixed(1)}%` : 'N/A';
   const top10Str = security.top10Pct !== null ? `${security.top10Pct.toFixed(1)}%` : 'N/A';
   const top1Str = security.top1Pct !== null ? `${security.top1Pct.toFixed(2)}%` : 'N/A';
 
@@ -905,7 +892,7 @@ function buildAlertMessage(pair, security) {
     `💰 <b>MC:</b> ${formatUsd(mc)}  |  ⏱ <b>Age:</b> ${ageStr}`,
     `💧 <b>LP:</b> ${formatUsd(lp)}  |  📊 <b>Vol 1h:</b> ${formatUsd(vol1h)}`,
     `🟢 <b>Buys/Sells (1h):</b> ${buys} / ${sells}`,
-    `🛡 <b>Buy/Sell Tax:</b> ${buyTaxStr} / ${sellTaxStr}`,
+    `🛡 <b>Buy/Sell Tax:</b> ${security.buyTaxPct.toFixed(1)}% / ${security.sellTaxPct.toFixed(1)}%`,
     `🐋 <b>Top 10:</b> ${top10Str}  |  <b>Top 1:</b> ${top1Str}`,
     `👨‍💻 <b>Dev:</b> ${security.devStatus}`,
     ``,
@@ -926,28 +913,34 @@ function activateSleepMode() {
   }, SLEEP_DURATION_MS);
 }
 
-// ==================== Main Scanner Loop (Top 1 Pick, Excl. Mega-Caps & Stablecoins) ====================
+// ==================== Main Scanner Loop (Fresh < 24h Only, Top 1 Pick) ====================
 async function runScanner() {
   if (isSleeping || isScanning) return;
   isScanning = true;
 
   try {
-    console.log('🔍 Scanning Ethereum Mainnet (WSS + DexScreener + GeckoTerminal)...');
+    console.log('🔍 Scanning Ethereum Mainnet for fresh tokens (10m - 24h)...');
     const { candidates, geckoPoolsMap } = await fetchCandidateAddresses();
     if (candidates.length === 0) {
-      console.log('ℹ️ No new Ethereum candidates found.');
+      console.log(`ℹ️ No new Ethereum candidates found (WSS watching ${wssDiscoveredTokens.size} token(s)).`);
       return;
     }
 
     const bestPairs = await fetchBestDexPairs(candidates, geckoPoolsMap);
 
-    // Exclude already alerted tokens, mega-caps (MC/FDV > $10M), and mega-LP / stablecoins (LP > $2M)
-    const rankedPairs = Array.from(bestPairs.entries())
+    // Filter: not alerted, valid pairCreatedAt, age 10m-1440m (24h), MC/FDV <= $10M, LP <= $2M
+    const freshRanked = Array.from(bestPairs.entries())
       .filter(([addr, pair]) => {
         if (alertedTokens.has(addr)) return false;
+        if (!pair.pairCreatedAt || Number(pair.pairCreatedAt) <= 0) return false;
+
+        const ageMinutes = (Date.now() - Number(pair.pairCreatedAt)) / 60000;
+        if (ageMinutes < MIN_TOKEN_AGE_MIN || ageMinutes > MAX_TOKEN_AGE_MIN) return false;
+
         const mcOrFdv = Math.max(Number(pair.marketCap || 0), Number(pair.fdv || 0));
         const lpUsd = Number(pair.liquidity?.usd || 0);
         if (mcOrFdv > MAX_MARKET_CAP_USD || lpUsd > MAX_LIQUIDITY_USD) return false;
+
         return true;
       })
       .map(([, pair]) => pair)
@@ -957,13 +950,13 @@ async function runScanner() {
         return Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0);
       });
 
-    console.log(`📊 Ranked ${rankedPairs.length} candidate(s) (MC <= $10M, LP <= $2M) by 1h Volume & Liquidity.`);
+    console.log(`📊 Fresh candidates (< 24h, MC <= $10M, LP <= $2M): ${freshRanked.length} out of ${bestPairs.size} evaluated.`);
 
-    if (rankedPairs.length === 0) return;
+    if (freshRanked.length === 0) return;
 
-    // Inspect #1 pick first; if honeypot or 100% tax, automatically fall through to #2, #3, etc.
-    for (let idx = 0; idx < rankedPairs.length; idx++) {
-      const pair = rankedPairs[idx];
+    // Inspect #1 fresh pick first; if honeypot or taxes > 5%, move to #2, #3, etc.
+    for (let idx = 0; idx < freshRanked.length; idx++) {
+      const pair = freshRanked[idx];
       const target = pair._targetToken || pair.baseToken;
       const tokenAddr = target.address;
       const lowerAddr = tokenAddr.toLowerCase();
@@ -971,11 +964,11 @@ async function runScanner() {
       if (alertedTokens.has(lowerAddr)) continue;
 
       try {
-        console.log(`🔎 Checking #${idx + 1} pick: $${target.symbol} | Vol 1h: ${formatUsd(pair.volume?.h1)} | LP: ${formatUsd(pair.liquidity?.usd)}`);
-        const security = await checkBasicSecurity(tokenAddr, pair.pairAddress);
+        console.log(`🔎 Checking #${idx + 1} fresh pick: $${target.symbol} | Age: ${formatTokenAge(pair.pairCreatedAt)} | Vol 1h: ${formatUsd(pair.volume?.h1)} | LP: ${formatUsd(pair.liquidity?.usd)}`);
+        const security = await checkSecurity(tokenAddr, pair.pairAddress);
 
         if (!security) {
-          console.log(`🚫 Honeypot / 100% Tax rejected (#${idx + 1}): $${target.symbol} (${tokenAddr}) — moving to next...`);
+          console.log(`🚫 Security rejected (#${idx + 1}): $${target.symbol} (${tokenAddr}) — moving to next...`);
           continue;
         }
 
@@ -999,9 +992,9 @@ async function runScanner() {
             });
           }
 
-          console.log(`🚀 ETH ALPHA ALERT SENT (#${idx + 1} Pick): $${target.symbol} (${tokenAddr})`);
+          console.log(`🚀 ETH ALPHA ALERT SENT (#${idx + 1} Fresh Pick): $${target.symbol} (${tokenAddr})`);
           activateSleepMode();
-          break; // Send only the Top 1 valid pick, then sleep 15 minutes
+          break; // Send only the Top 1 valid fresh pick, then sleep 15 minutes
         }
       } catch (err) {
         console.error(`⚠️ Error checking token ${tokenAddr}:`, err.message);
